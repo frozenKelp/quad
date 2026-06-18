@@ -1,155 +1,59 @@
 # QUAD
 
-Quadlets are the most reliable way to run containers under systemd, but the management experience is clunky: you jump between project folders and system directories, copy unit files around by hand, and forget to reload the daemon.
+Quadlets are the most reliable way to run containers under systemd, but the management
+experience is clunky: you copy unit files into system directories by hand, juggle variables and
+`.env` files, and forget to `daemon-reload`.
 
-**QUAD** is a lightweight Bash tool that makes Quadlet management less painful. It keeps your unit files in your project and wraps the placement, `systemctl`, and `podman.socket` plumbing behind friendly commands.
+**QUAD** , Now a Go tool that makes Quadlet management less painful. It keeps your unit files in a project system, and layers of configuration through a **cascading manifest** system,like css. renders clean deployable units into a versioned snapshot, and installs them under systemd.
 
-*The name **Quad** is just short for **Quadlets** — nothing grand like "Quadlets Utility And Deployment tool".*
+> **Status: v2 WIP** A Go rewrite (Bash version is thrown out; it lives on the `bash` branch .)
+> The current command set — `setup`, `init`, `generate`, `deploy`, `doctor`, `socket` .
 
-> **Status:** This branch is `0.6.9`, a modular rewrite in progress. **What's documented below is what actually works today.** The larger 0.6.9 goal (copy-install, `.env` rendering, `up`/`down`/`ps`/`logs`, deployment records) is tracked in [Roadmap](#roadmap) and is **not** all built yet.
 
-## The WHY
+## Model
 
-- Standard Quadlet management makes you copy files into `~/.config/containers/systemd/` or `/etc/containers/systemd/`, which splits your project across two places and fights version control.
-- If you break something, there's no easy rollback, and running a git repo *inside* the systemd directory is a bad idea.
+**Warning:** this is highly specific for my own use. and may not be to your liking. \
+it assumes that you keep all quadletfiles in a centralised folder `root`(often git controlled). and subfolders[`projects`] with the container file and its configs/data.
 
-QUAD keeps the source in your project and gives you one interface over the systemd search paths, rootless or rootful, plus a wrapper for `podman.socket`.
+QUAD reads three tiers of **cascading config manifests** (`.ccm`, TOML):
 
-## Architecture
+    root < project < file
+and simmilar to css, the most specific wins 
 
-QUAD is a thin dispatcher (`quad`) that sources focused modules from `lib/` and routes to a command:
+- **`root.ccm`** at your quadlet root: discovered projects, repo-wide settings/vars, and the
+  user-annotation registry.
+- **`project.ccm`** per project: project vars, per-file overrides, settings.
+- **in-file annotations** eg. `#> /etc/containers/systemd/web.container` (deploy here).
+  - Users can register their own annotations that devolve into settings.
 
-```text
-quad            # dispatcher: resolves its own path, parses flags, routes
-lib/
-  common.sh     # config, logging, mode detection, unit-name derivation, helpers
-  doctor.sh     # read-only host readiness
-  socket.sh     # podman.socket management
-  legacy.sh     # add / rm / ls / status (the classic verbs)
-  help.sh       # usage help
-quad.conf       # version, paths, socket unit, state dirs, colour palette
-install.sh      # installs dependencies + symlinks quad and quad.conf
-```
+`quad generate` resolves every unit, expands `${VAR}`, strips the annotations, and writes a
+clean copy into a **fakeroot, `GEN/`** folder that mirrors `/` (`/etc/...`, `~/.config/...`). `GEN/` is its
+own git repo, auto-committed each run, so deployment history and rollback are just git.
 
-The `quad` entrypoint resolves its own symlink to find `lib/`, so it works when installed via `~/.local/bin/quad`.
+## Commands
 
-## Requirements
-
-QUAD targets **modern hosts** — primary target is **Debian 13 (Trixie)** with **Podman 5.4.2**. `quad doctor` checks all of this for you and prints the fix for anything missing.
-
-| Need | Notes |
+| Command | Purpose |
 | --- | --- |
-| Podman | **≥ 5.0** (Quadlet generator + `.pod`); the 5.6 `podman quadlet` CLI is *not* required |
-| systemd | with the Quadlet generator installed |
-| cgroup v2 | unified hierarchy |
-| `jq` | dependency for the upcoming records engine; installed by `install.sh` |
-| `gettext-base`, `util-linux`, `iproute2`, `git`, `coreutils` | supporting tools |
+| `quad version` | print version |
+| `quad setup` | create the global config dir (`~/.config/quad`) |
+| `quad init [root]` | discover projects, scaffold `root.ccm` + `project.ccm`, gitignore + `git init` `GEN/` |
+| `quad generate` (`gen`) | render projects into `GEN/` and commit a timestamped snapshot |
+| `quad deploy` | overlay `GEN/` onto `/` (copy/symlink, per-file privilege) + `daemon-reload`; warns on dirty tree / missing `Secret=` |
+| `quad doctor` | read-only host readiness report |
+| `quad socket` | manage `podman.socket` (status/enable/disable/start/stop/restart) |
+| `quad up` _*[ wip ]*_ | deploy, then enable/start |
 
-One-liner (Debian/Ubuntu) — or just run `./install.sh install`, which does this for you:
+## Build
 
-```bash
-sudo apt update && sudo apt install -y podman systemd jq gettext-base util-linux iproute2 git coreutils
-```
-
-## Setup
-
-```bash
-git clone https://github.com/frozenKelp/quad-tool.git
-cd quad-tool
-chmod +x install.sh
-./install.sh install      # installs deps, then symlinks quad + quad.conf into place
-
-# Uninstall:
-./install.sh uninstall
-```
-
-The installer symlinks `quad` → `$HOME/.local/bin/quad` and `quad.conf` → `$HOME/.config/quad/quad.conf`, and adds `~/.local/bin` to your PATH if needed.
-
-> **Note:** the script itself isn't copied anywhere — `install.sh` just symlinks `quad` and `quad.conf` from the cloned directory. If you delete the clone, `quad` stops working.
-
-## Usage
-
-QUAD handles both rootless and rootful through a single interface. Add `-r`/`--root` to any command to target the system level (`/etc/containers/systemd`) with `sudo`.
-
-### Check your host
+Requires Go 1.26+.
 
 ```bash
-quad doctor          # read-only readiness report (Podman version, generator,
-                     # systemd, cgroup v2, lingering, journalctl, tooling, ...)
+go build -o quad ./cmd/quad     # or: go install ./cmd/quad
+go test ./...
 ```
 
-`doctor` never changes anything — it detects problems and prints the exact fix.
-
-### Container / unit management
+QUAD targets Linux hosts (Debian 13 / Podman 5.4.2). It cross-compiles from any OS:
 
 ```bash
-quad add ./web.container -re   # link a unit file into the Quadlet dir, then reload
-quad ls                        # list the Quadlet dir
-quad status                    # systemctl status for all Quadlets
-quad status web                # status for web.service (derived from web.container)
-quad rm web.container -re      # remove the link, then reload
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o quad ./cmd/quad
 ```
-
-The `-re`/`--reload` flag triggers a `daemon-reload` so your changes take effect.
-
-> **Note:** today `add` still **symlinks** the file into the systemd directory (the v1 mechanism). 0.6.9 will replace this with a deliberate **copy-install** — see [Roadmap](#roadmap).
-
-### Socket management
-
-```bash
-quad socket status              # owner / path / state / persistence table
-quad socket enable             # enable + start podman.socket (and lingering)
-quad socket start -p           # start and enable on boot (-p / --persist)
-quad socket stop
-```
-
-(`sokt` still works as an alias for `socket`.)
-
-### Help & version
-
-```bash
-quad help                      # command overview
-quad -v                        # version, with the git commit it was built from
-```
-
-## Flags
-
-| Flag | Meaning |
-| --- | --- |
-| `-r`, `--root` | target system-level (rootful) with `sudo` |
-| `-re`, `--reload` | run `systemctl daemon-reload` |
-| `-y`, `--yes` | assume yes — skip confirmation prompts (useful over SSH) |
-| `-p`, `--persist` | for `socket`: also enable/disable on boot |
-| `-v`, `--version` | print version |
-
-## Configuration
-
-`quad.conf` (symlinked to `~/.config/quad/quad.conf`) holds the version, the rootless/rootful Quadlet directories (`QUAD_USER_DIR` / `QUAD_ROOT_DIR`), the socket unit, the state directories (used by the upcoming records engine), and the colour palette. Edit it to taste.
-
-## Roadmap
-
-`0.6.9` is being built in phases. Landed: the modular structure, `doctor`, `socket`, and the classic verbs. Coming next:
-
-- **Copy-install** — `add`/`install` copies the rendered unit into the systemd dir (a deliberate snapshot) instead of symlinking.
-- **`.env` rendering** — substitute `${VAR}` placeholders from a project `.env` at install time.
-- **Lifecycle** — `up` / `down` / `restart` / `start` / `stop` / `enable` / `disable`.
-- **`ps`** — correlated status (file → unit → active/enabled/failed) with drift detection.
-- **`logs`** — a `journalctl` wrapper.
-- **Deployment records** — rich JSON history per deploy, enabling future history/rollback.
-
-## Dependencies (detail)
-
-* Linux kernel 5.15+, `systemd`, cgroup v2
-* `podman` ≥ 5.0 (Quadlet generator) & `conmon`
-* `systemd-container` (`loginctl`) for user lingering
-* `bash` 4+, `coreutils`, `grep`, `sed`, `awk`
-* `jq`, `gettext-base` (`envsubst`), `util-linux` (`flock`, `column`), `iproute2` (`ss`), `git`
-* `sudo` — only for `--root` / system-level sockets
-
-## Contributing
-
-The goal is a pragmatic, systemd-native Quadlet manager. PRs and issues welcome — fork it and make it yours.
-
-## License
-
-MIT. Free to use, modify, and distribute.
