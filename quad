@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# quad — dispatcher. Resolves its own location, sources lib modules, parses
+# global flags, routes to a verb. All logic lives in lib/*.sh.
+set -uo pipefail
+
+# Resolve real script dir even when invoked via symlink (~/.local/bin/quad).
+_src="${BASH_SOURCE[0]}"
+while [ -L "$_src" ]; do
+  _dir="$(cd -P "$(dirname "$_src")" && pwd)"; _src="$(readlink "$_src")"
+  case "$_src" in /*) ;; *) _src="$_dir/$_src" ;; esac
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$_src")" && pwd)"
+
+. "$SCRIPT_DIR/lib/common.sh"
+quad_load_conf
+. "$SCRIPT_DIR/lib/socket.sh"
+. "$SCRIPT_DIR/lib/legacy.sh"
+. "$SCRIPT_DIR/lib/doctor.sh"
+. "$SCRIPT_DIR/lib/help.sh"
+
+# --- parse global flags; collect positionals ---
+export QUAD_FORCE_ROOT=0 QUAD_RELOAD=0 QUAD_ASSUME_YES=0 QUAD_DRY_RUN=0 QUAD_PERSIST=0
+export QUAD_FOLLOW=0 QUAD_LINES="" QUAD_ENV_FILE=""
+args=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -v|--version) shift; printf 'quad %s' "$QUAD_VERSION"
+      prov="$(git_provenance "$SCRIPT_DIR" 2>/dev/null)" && printf ' (g%s)' "${prov%% *}"; printf '\n'; exit 0 ;;
+    -r|--root)    QUAD_FORCE_ROOT=1 ;;
+    -re|--reload) QUAD_RELOAD=1 ;;
+    -y|--yes)     QUAD_ASSUME_YES=1 ;;
+    --dry-run)    QUAD_DRY_RUN=1 ;;
+    -p|--persist) QUAD_PERSIST=1 ;;
+    -f|--follow)  QUAD_FOLLOW=1 ;;
+    -n)           shift; QUAD_LINES="${1:-}" ;;
+    --env)        shift; QUAD_ENV_FILE="${1:-}" ;;
+    --)           shift; while [ $# -gt 0 ]; do args+=("$1"); shift; done; break ;;
+    -*)           q_err "unknown flag: $1"; exit 1 ;;
+    *)            args+=("$1") ;;
+  esac
+  shift
+done
+set -- "${args[@]:-}"
+
+MODE="$(detect_mode)"
+verb="${1:-help}"; [ $# -gt 0 ] && shift
+
+case "$verb" in
+  doctor)              doctor_run "$MODE" ;;
+  socket|sokt)         socket_cmd "$MODE" "$@" ;;
+  add)                 legacy_add "$MODE" "$@" ;;
+  rm)                  legacy_rm "$MODE" "$@" ;;
+  ls)                  legacy_ls "$MODE" "$@" ;;
+  status)              legacy_status "$MODE" "$@" ;;
+  help|"")             help_cmd "$@" ;;
+  *) q_err "unknown command '$verb'"; printf '\n'; help_main; exit 1 ;;
+esac
